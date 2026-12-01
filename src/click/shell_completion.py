@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections.abc as cabc
 import os
 import re
+import shlex
 import typing as t
 from gettext import gettext as _
 
@@ -97,8 +98,8 @@ _SOURCE_BASH = """\
     local IFS=$'\\n'
     local response
 
-    response=$(env COMP_WORDS="${COMP_WORDS[*]}" COMP_CWORD=$COMP_CWORD \
-%(complete_var)s=bash_complete $1)
+    response=$(env -- COMP_WORDS="${COMP_WORDS[*]}" COMP_CWORD=$COMP_CWORD \
+%(complete_var_word)s=bash_complete "$1")
 
     for completion in $response; do
         IFS=',' read type value <<< "$completion"
@@ -118,23 +119,24 @@ _SOURCE_BASH = """\
 }
 
 %(complete_func)s_setup() {
-    complete -o nosort -F %(complete_func)s %(prog_name)s
+    complete -o nosort -F %(complete_func)s -- %(prog_name_word)s
 }
 
 %(complete_func)s_setup;
 """
 
 _SOURCE_ZSH = """\
-#compdef %(prog_name)s
+%(compdef_header)s
 
 %(complete_func)s() {
     local -a completions
     local -a completions_with_descriptions
     local -a response
-    (( ! $+commands[%(prog_name)s] )) && return 1
+    local prog_name=%(prog_name_word)s
+    (( ! ${+commands[$prog_name]} )) && return 1
 
-    response=("${(@f)$(env COMP_WORDS="${words[*]}" COMP_CWORD=$((CURRENT-1)) \
-%(complete_var)s=zsh_complete %(prog_name)s)}")
+    response=("${(@f)$(env -- COMP_WORDS="${words[*]}" COMP_CWORD=$((CURRENT-1)) \
+%(complete_var_word)s=zsh_complete "$prog_name")}")
 
     for type key descr in ${response}; do
         if [[ "$type" == "plain" ]]; then
@@ -164,14 +166,14 @@ if [[ $zsh_eval_context[-1] == loadautofunc ]]; then
     %(complete_func)s "$@"
 else
     # eval/source/. command, register function for later
-    compdef %(complete_func)s %(prog_name)s
+    compdef %(complete_func)s %(prog_name_word)s
 fi
 """
 
 _SOURCE_FISH = """\
 function %(complete_func)s;
-    set -l response (env %(complete_var)s=fish_complete COMP_WORDS=(commandline -cp) \
-COMP_CWORD=(commandline -t) %(prog_name)s);
+    set -l response (env -- %(complete_var_word)s=fish_complete \
+COMP_WORDS=(commandline -cp) COMP_CWORD=(commandline -t) %(prog_name_word)s);
 
     for completion in $response;
         set -l metadata (string split "," $completion);
@@ -186,7 +188,7 @@ COMP_CWORD=(commandline -t) %(prog_name)s);
     end;
 end;
 
-complete --no-files --command %(prog_name)s --arguments \
+complete --no-files --command %(command_pattern_word)s --arguments \
 "(%(complete_func)s)";
 """
 
@@ -295,7 +297,26 @@ class ShellComplete:
         return "\n".join(out)
 
 
-class BashComplete(ShellComplete):
+class _BuiltinShellComplete(ShellComplete):
+    _quote = staticmethod(shlex.quote)
+
+    def source_vars(self) -> dict[str, t.Any]:
+        # env accepts non-identifier names, but '=' would change the assignment.
+        if not self.complete_var or any(c in self.complete_var for c in "=\0"):
+            raise ValueError("Invalid completion environment variable name.")
+
+        # env would interpret a command containing '=' as another assignment.
+        if not self.prog_name or any(c in self.prog_name for c in "=\0"):
+            raise ValueError("Invalid program name for shell completion.")
+
+        return {
+            **super().source_vars(),
+            "complete_var_word": self._quote(self.complete_var),
+            "prog_name_word": self._quote(self.prog_name),
+        }
+
+
+class BashComplete(_BuiltinShellComplete):
     """Shell completion for Bash."""
 
     name = "bash"
@@ -347,11 +368,22 @@ class BashComplete(ShellComplete):
         return f"{item.type},{item.value}"
 
 
-class ZshComplete(ShellComplete):
+class ZshComplete(_BuiltinShellComplete):
     """Shell completion for Zsh."""
 
     name = "zsh"
     source_template = _SOURCE_ZSH
+
+    def source_vars(self) -> dict[str, t.Any]:
+        result = super().source_vars()
+        # compinit splits the header as text without interpreting shell quotes.
+        # Names that cannot be represented there still work with source or eval.
+        result["compdef_header"] = ""
+
+        if not re.search(r"^-|\s", self.prog_name):
+            result["compdef_header"] = f"#compdef {self.prog_name}"
+
+        return result
 
     def get_completion_args(self) -> tuple[list[str], str]:
         cwords = split_arg_string(os.environ["COMP_WORDS"])
@@ -369,11 +401,31 @@ class ZshComplete(ShellComplete):
         return f"{item.type}\n{item.value}\n{item.help if item.help else '_'}"
 
 
-class FishComplete(ShellComplete):
+class FishComplete(_BuiltinShellComplete):
     """Shell completion for Fish."""
 
     name = "fish"
     source_template = _SOURCE_FISH
+
+    def source_vars(self) -> dict[str, t.Any]:
+        result = super().source_vars()
+        # Fish's complete builtin unescapes command patterns itself. Hex
+        # escapes keep punctuation literal in that second round of parsing.
+        pattern = re.sub(
+            r"[^a-zA-Z0-9_./-]",
+            lambda m: f"\\U{ord(m[0]):08x}",
+            self.prog_name,
+        )
+        result["command_pattern_word"] = self._quote(pattern)
+        return result
+
+    @staticmethod
+    def _quote(value: str) -> str:
+        # Fish recognizes escaped backslashes and apostrophes in single quotes.
+        if re.fullmatch(r"[a-zA-Z0-9_./-]+", value):
+            return value
+
+        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
     def get_completion_args(self) -> tuple[list[str], str]:
         cwords = split_arg_string(os.environ["COMP_WORDS"])
@@ -452,8 +504,6 @@ def split_arg_string(string: str) -> list[str]:
     .. versionchanged:: 8.2
         Moved to ``shell_completion`` from ``parser``.
     """
-    import shlex
-
     lex = shlex.shlex(string, posix=True)
     lex.whitespace_split = True
     lex.commenters = ""
