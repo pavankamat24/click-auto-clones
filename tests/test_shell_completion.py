@@ -1,3 +1,7 @@
+import os
+import shutil
+import subprocess
+import sys
 import warnings
 
 import pytest
@@ -303,6 +307,88 @@ def test_full_source(runner, shell):
     cli = Group("cli", commands=[Command("a"), Command("b")])
     result = runner.invoke(cli, env={"_CLI_COMPLETE": f"{shell}_source"})
     assert f"_CLI_COMPLETE={shell}_complete" in result.output
+
+
+@pytest.mark.parametrize(
+    ("shell", "setup", "invoke"),
+    [
+        (
+            "bash",
+            'complete -p -- "$1" >/dev/null || exit 1',
+            '"$2" "$1"; printf "%s\\n" "${COMPREPLY[@]}"',
+        ),
+        (
+            "zsh",
+            '[[ ${_comps[$1]} == "$2" ]] || exit 1',
+            'compadd() { printf "%s\\n" "${completions[@]}"; }; CURRENT=1; "$2"',
+        ),
+        (
+            "fish",
+            "",
+            'set -l line (string escape -- "$argv[1]"); '
+            'complete --do-complete "$line "',
+        ),
+    ],
+)
+@pytest.mark.usefixtures("_patch_for_completion")
+def test_source_treats_metadata_as_literal(
+    runner, tmp_path, monkeypatch, shell, setup, invoke
+):
+    executable = shutil.which(shell)
+
+    if os.name == "nt" or executable is None:
+        pytest.skip(f"Requires {shell} on a POSIX system.")
+
+    prog_name = "tool [demo]\n*;'\\"
+    complete_var = "-completion [demo];'\\"
+    cli = Command("cli")
+    result = runner.invoke(
+        cli,
+        prog_name=prog_name,
+        complete_var=complete_var,
+        env={complete_var: f"{shell}_source"},
+    )
+    assert result.exit_code == 0, result.exception
+
+    # Exercise the generated callback using a local stand-in for the real CLI.
+    program = tmp_path / prog_name
+    (tmp_path / "click-test-python").symlink_to(sys.executable)
+    suggestion = {
+        "bash": "plain,match",
+        "zsh": "plain\nmatch\n_",
+        "fish": "plain,match",
+    }
+    program.write_text(
+        "#!/usr/bin/env click-test-python\n"
+        "import os\n"
+        f"assert os.environ[{complete_var!r}] == {f'{shell}_complete'!r}\n"
+        f"print({suggestion[shell]!r})\n"
+    )
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    func_name = ShellComplete(cli, {}, prog_name, complete_var).func_name
+    prelude = "autoload -Uz compinit; compinit -D" if shell == "zsh" else ""
+    options = {"bash": ["--noprofile", "--norc"], "zsh": ["-f"], "fish": ["-N"]}
+    script = "\n".join((prelude, result.output, setup, invoke))
+    args = [prog_name, func_name] if shell == "fish" else [shell, prog_name, func_name]
+    proc = subprocess.run(
+        [executable, *options[shell], "-c", script, *args],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == "match\n", proc.stderr
+    assert not proc.stderr
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh", "fish"])
+@pytest.mark.usefixtures("_patch_for_completion")
+def test_source_rejects_ambiguous_assignment(shell):
+    cls = click.shell_completion.get_completion_class(shell)
+    comp = cls(Command("cli"), {}, "cli", "COMP=OTHER")
+
+    with pytest.raises(ValueError, match="Invalid completion environment variable"):
+        comp.source()
 
 
 @pytest.mark.parametrize(
