@@ -395,6 +395,19 @@ def test_edit(runner):
             assert reopened_file.read() == "aTest\nbTest"
 
 
+@pytest.mark.skipif(WIN, reason="No sed on Windows.")
+def test_edit_files_with_quotes(tmp_path, monkeypatch):
+    files = [tmp_path / 'first "draft.txt', tmp_path / "second draft.txt"]
+
+    for file in files:
+        file.write_text("a\n")
+
+    monkeypatch.setenv("VISUAL", "sed -i~ 's/$/ draft/'")
+
+    assert click.edit(filename=(str(file) for file in files)) is None
+    assert [file.read_text() for file in files] == ["a draft\n", "a draft\n"]
+
+
 @pytest.mark.parametrize(
     ("prompt_required", "required", "args", "expect"),
     [

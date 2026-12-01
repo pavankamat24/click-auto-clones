@@ -520,6 +520,7 @@ class Editor:
         return "vi"
 
     def edit_files(self, filenames: cabc.Iterable[str]) -> None:
+        import shlex
         import subprocess
 
         editor = self.get_editor()
@@ -529,18 +530,26 @@ class Editor:
             environ = os.environ.copy()
             environ.update(self.env)
 
-        exc_filename = " ".join(f'"{filename}"' for filename in filenames)
-
         try:
-            c = subprocess.Popen(
-                args=f"{editor} {exc_filename}", env=environ, shell=True
-            )
+            if WIN:
+                exc_filename = " ".join(f'"{filename}"' for filename in filenames)
+                c = subprocess.Popen(
+                    f"{editor} {exc_filename}", env=environ, shell=True
+                )
+            else:
+                args = shlex.split(editor)
+
+                if not args:
+                    raise ValueError(_("No editor command was specified"))
+
+                c = subprocess.Popen([*args, *filenames], env=environ, shell=False)
+
             exit_code = c.wait()
             if exit_code != 0:
                 raise ClickException(
                     _("{editor}: Editing failed").format(editor=editor)
                 )
-        except OSError as e:
+        except (OSError, ValueError) as e:
             raise ClickException(
                 _("{editor}: Editing failed: {e}").format(editor=editor, e=e)
             ) from e

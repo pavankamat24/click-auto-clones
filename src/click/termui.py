@@ -758,6 +758,10 @@ def edit(
         ``filename`` now accepts any ``Iterable[str]`` in addition to a ``str``
         if the ``editor`` supports editing multiple files at once.
 
+        On POSIX, the editor command is split into an executable and
+        options and run directly. Use a wrapper script if the editor
+        command requires shell features.
+
     """
     from ._termui_impl import Editor
 
